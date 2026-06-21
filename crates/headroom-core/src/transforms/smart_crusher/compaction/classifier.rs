@@ -57,6 +57,12 @@ pub struct ClassifyConfig {
     /// `<` count above which a long string is considered HTML-ish.
     /// Default: 3.
     pub html_min_open_brackets: usize,
+    /// When `false`, strings that would classify as [`CellClass::Opaque`]
+    /// are downgraded to [`CellClass::Scalar`] so they render verbatim
+    /// instead of becoming a `<<ccr:…>>` marker. Gates every opaque path
+    /// (compactor cell + document walker) from a single decision point.
+    /// Default: `true`.
+    pub emit_opaque_markers: bool,
 }
 
 impl Default for ClassifyConfig {
@@ -65,6 +71,7 @@ impl Default for ClassifyConfig {
             opaque_min_bytes: 256,
             base64_alphabet_ratio: 0.95,
             html_min_open_brackets: 3,
+            emit_opaque_markers: true,
         }
     }
 }
@@ -96,6 +103,13 @@ fn classify_string(s: &str, cfg: &ClassifyConfig) -> CellClass {
 
     // Opaque-blob check — only for strings above the byte threshold.
     if s.len() <= cfg.opaque_min_bytes {
+        return CellClass::Scalar;
+    }
+
+    // With marker emission off there is no opaque treatment at all: the
+    // string stays a verbatim scalar rather than being offloaded behind
+    // a `<<ccr:…>>` marker nothing in the prompt could resolve.
+    if !cfg.emit_opaque_markers {
         return CellClass::Scalar;
     }
 

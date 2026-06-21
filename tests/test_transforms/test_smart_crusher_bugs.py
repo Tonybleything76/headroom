@@ -12,6 +12,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from headroom import SmartCrusherConfig
+from headroom.config import CCRConfig
 from headroom.transforms.smart_crusher import SmartCrusher
 
 # ---------------------------------------------------------------------------
@@ -122,6 +123,72 @@ class TestRecursionDepthLimit:
         result, was_modified, info = crusher._smart_crush_content(content)
         parsed = json.loads(result)
         assert isinstance(parsed, list)
+
+
+class TestOpaqueMarkerGate:
+    """`enable_ccr_marker` must gate the opaque-blob path too.
+
+    Before the fix, `enable_ccr_marker` (driven by `CCRConfig.enabled` /
+    `inject_retrieval_marker`) gated only the row-drop sentinel; opaque
+    string cells over `opaque_min_bytes` still emitted
+    `<<ccr:HASH,kind,size>>` markers unconditionally, so no configuration
+    could produce a marker-free prompt.
+    """
+
+    def test_disabled_ccr_suppresses_opaque_markers(self) -> None:
+        crusher = SmartCrusher(
+            ccr_config=CCRConfig(enabled=False, inject_retrieval_marker=False)
+        )
+        rows = [{"path": "a.py", "line": i, "content": "x" * 300} for i in range(10)]
+        out = crusher.crush(json.dumps(rows))
+        assert "<<ccr:" not in out.compressed
+
+    def test_default_ccr_still_emits_opaque_markers(self) -> None:
+        # Gate is opt-out: the default config keeps emitting markers so
+        # offloaded blobs stay retrievable.
+        crusher = SmartCrusher()
+        rows = [{"path": "a.py", "line": i, "content": "x" * 300} for i in range(10)]
+        out = crusher.crush(json.dumps(rows))
+        assert "<<ccr:" in out.compressed
+
+
+class TestLosslessOnlyMode:
+    """`lossless_only` produces marker-free, byte-recoverable output.
+
+    Strict mode: lossless tabular compaction still applies, but any path
+    that would need a CCR marker (lossy row-drop OR opaque-blob offload)
+    leaves the content uncompacted instead — so the result is always
+    marker-free and decodes back to the original input without loss.
+    """
+
+    def _droppable_rows(self) -> list[dict]:
+        return [{"path": "a.py", "line": i, "content": "x" * 300} for i in range(50)]
+
+    def test_lossless_only_is_marker_free_and_byte_recoverable(self) -> None:
+        rows = self._droppable_rows()
+        config = SmartCrusherConfig(
+            min_items_to_analyze=3,
+            min_tokens_to_crush=0,
+            lossless_min_savings_ratio=0.99,  # force the would-be-lossy path
+            lossless_only=True,
+        )
+        out = SmartCrusher(config=config).crush(json.dumps(rows))
+        assert "<<ccr:" not in out.compressed
+        assert json.loads(out.compressed) == rows
+
+    def test_crush_kwarg_overrides_configured_mode(self) -> None:
+        # Configured non-strict, but the per-call kwarg forces strict mode
+        # for this call: marker-free and fully recoverable.
+        rows = self._droppable_rows()
+        config = SmartCrusherConfig(
+            min_items_to_analyze=3,
+            min_tokens_to_crush=0,
+            lossless_min_savings_ratio=0.99,
+        )
+        crusher = SmartCrusher(config=config)
+        out = crusher.crush(json.dumps(rows), lossless_only=True)
+        assert "<<ccr:" not in out.compressed
+        assert json.loads(out.compressed) == rows
 
 
 # Stage 3c.1 lockstep bug-fix tests previously lived here; they probed
