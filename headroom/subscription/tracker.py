@@ -727,8 +727,12 @@ class SubscriptionTracker(QuotaTracker):
                 self._state.mark_error("fetch returned None")
             return
 
-        # Read transcript-based window tokens
-        window_tokens = _compute_window_tokens_for_snapshot(snapshot)
+        # Read transcript-based window tokens. This scans every
+        # ~/.claude/projects/**/*.jsonl transcript and ``json.loads`` each line,
+        # which can take seconds on large or long-running sessions. Run it off
+        # the event loop so it cannot block ``/health`` or other in-flight
+        # proxied requests (the proxy shares a single asyncio event loop).
+        window_tokens = await asyncio.to_thread(_compute_window_tokens_for_snapshot, snapshot)
 
         # Detect anomalies
         discrepancies = _detect_discrepancies(snapshot, window_tokens)
