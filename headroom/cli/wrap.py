@@ -330,6 +330,7 @@ def _start_proxy(
     openai_api_url: str | None = None,
     anthropic_api_url: str | None = None,
     copilot_api_token: str | None = None,
+    bedrock_sign: bool = False,
 ) -> subprocess.Popen:
     """Start Headroom proxy as a background subprocess.
 
@@ -368,6 +369,10 @@ def _start_proxy(
     _region = region or os.environ.get("HEADROOM_REGION")
     if _region:
         cmd.extend(["--region", _region])
+
+    # Direct-to-AWS Bedrock SigV4 re-signing (CLAUDE_CODE_USE_BEDROCK turnkey).
+    if bedrock_sign:
+        cmd.append("--bedrock-sign")
 
     if openai_api_url:
         cmd.extend(["--openai-api-url", openai_api_url])
@@ -618,6 +623,7 @@ def _write_claude_wrap_base_url(
     proxy_url: str,
     *,
     foundry_mode: bool = False,
+    env_key: str | None = None,
     settings_path: Path | None = None,
 ) -> str | None:
     """Persist proxy URL into project-local settings env key for daemon child inheritance.
@@ -641,7 +647,7 @@ def _write_claude_wrap_base_url(
     if not isinstance(payload, dict):
         payload = {}
     env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
-    key = "ANTHROPIC_FOUNDRY_BASE_URL" if foundry_mode else "ANTHROPIC_BASE_URL"
+    key = env_key or ("ANTHROPIC_FOUNDRY_BASE_URL" if foundry_mode else "ANTHROPIC_BASE_URL")
     previous = env_map.get(key)
     env_map[key] = proxy_url
     payload["env"] = env_map
@@ -654,6 +660,7 @@ def _restore_claude_wrap_base_url(
     previous: str | None,
     *,
     foundry_mode: bool = False,
+    env_key: str | None = None,
     settings_path: Path | None = None,
 ) -> None:
     """Restore (or remove) the env key written by _write_claude_wrap_base_url.
@@ -675,7 +682,7 @@ def _restore_claude_wrap_base_url(
     env_map = payload.get("env")
     if not isinstance(env_map, dict):
         return
-    key = "ANTHROPIC_FOUNDRY_BASE_URL" if foundry_mode else "ANTHROPIC_BASE_URL"
+    key = env_key or ("ANTHROPIC_FOUNDRY_BASE_URL" if foundry_mode else "ANTHROPIC_BASE_URL")
     if previous is None:
         if key not in env_map:
             return
@@ -2266,6 +2273,7 @@ def _ensure_proxy(
     openai_api_url: str | None = None,
     anthropic_api_url: str | None = None,
     copilot_api_token: str | None = None,
+    bedrock_sign: bool = False,
 ) -> subprocess.Popen | None:
     """Start or verify proxy. Returns process handle if we started it."""
     helpers = _live_wrap_module()
@@ -2457,6 +2465,7 @@ def _ensure_proxy(
                     openai_api_url=openai_api_url,
                     anthropic_api_url=anthropic_api_url,
                     copilot_api_token=copilot_api_token,
+                    bedrock_sign=bedrock_sign,
                 ),
             )
             click.echo(f"  Proxy ready on http://127.0.0.1:{port}")
@@ -3044,6 +3053,9 @@ def claude(
     proxy_holder: list[subprocess.Popen | None] = [None]
     _saved_base_url: list[str | None] = [None]  # previous settings.json value for restore
     _settings_foundry: list[bool] = [False]
+    # Which settings.json env key wrap wrote (so the finally block restores the
+    # same one). None falls back to the foundry/anthropic default in the helper.
+    _settings_env_key: list[str | None] = [None]
     cleanup = _make_cleanup(proxy_holder, port)
     _register_proxy_client(port)
     signal.signal(signal.SIGINT, _ignore_child_sigint)
@@ -3114,6 +3126,25 @@ def claude(
         # by Headroom. This is the turnkey Vertex compression path.
         use_vertex = bool(os.environ.get("CLAUDE_CODE_USE_VERTEX"))
 
+        # Detect Bedrock mode: with CLAUDE_CODE_USE_BEDROCK=1, Claude Code IGNORES
+        # ANTHROPIC_BASE_URL and talks to the AWS Bedrock runtime, SigV4-signing
+        # each InvokeModel request. The documented endpoint override is
+        # ANTHROPIC_BEDROCK_BASE_URL. Point it at Headroom and the proxy
+        # compresses the body — but compression invalidates the SigV4 signature,
+        # so the proxy must re-sign before forwarding to AWS. We therefore start
+        # it with --bedrock-sign (boto3 default credential chain — the same creds
+        # Claude Code already uses) and forward to the regional endpoint derived
+        # from the region. Turnkey Bedrock compression; no re-signing gateway.
+        use_bedrock = bool(os.environ.get("CLAUDE_CODE_USE_BEDROCK"))
+        # Region precedence mirrors Claude Code's Bedrock resolution: explicit
+        # --region wins, then AWS_REGION / AWS_DEFAULT_REGION, else the proxy
+        # default — so the signer targets the same endpoint Claude Code would.
+        bedrock_region = (
+            (region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+            if use_bedrock
+            else region
+        )
+
         proxy_holder[0] = _ensure_proxy(
             port,
             no_proxy,
@@ -3122,8 +3153,9 @@ def claude(
             agent_type="claude",
             code_graph=code_graph,
             backend=backend,
-            region=region,
+            region=bedrock_region,
             anthropic_api_url=foundry_upstream,
+            bedrock_sign=use_bedrock,
         )
         _push_runtime_env(port, no_proxy)
 
@@ -3164,6 +3196,12 @@ def claude(
                 f"  Vertex mode: ANTHROPIC_VERTEX_BASE_URL={proxy_url} "
                 "→ compress, then forward to Vertex with your GCP ADC token"
             )
+        elif use_bedrock:
+            _region_label = bedrock_region or "us-west-2"
+            click.echo(
+                f"  Bedrock mode: ANTHROPIC_BEDROCK_BASE_URL={proxy_url} "
+                f"→ compress, re-sign (SigV4), then forward to AWS [{_region_label}]"
+            )
         elif foundry_upstream:
             click.echo(
                 f"  Foundry mode: ANTHROPIC_FOUNDRY_BASE_URL={proxy_url} → upstream {foundry_upstream}"
@@ -3181,6 +3219,12 @@ def claude(
             # ANTHROPIC_VERTEX_PROJECT_ID, CLOUD_ML_REGION, ADC — all inherited);
             # we only redirect its Vertex endpoint to Headroom.
             env["ANTHROPIC_VERTEX_BASE_URL"] = proxy_url
+        elif use_bedrock:
+            # Claude Code stays in Bedrock mode (keeps CLAUDE_CODE_USE_BEDROCK,
+            # AWS_REGION, AWS_PROFILE / SSO creds — all inherited); we only
+            # redirect its Bedrock endpoint to Headroom, which re-signs before
+            # forwarding to AWS.
+            env["ANTHROPIC_BEDROCK_BASE_URL"] = proxy_url
         elif foundry_upstream:
             env["ANTHROPIC_FOUNDRY_BASE_URL"] = proxy_url
         else:
@@ -3190,8 +3234,9 @@ def claude(
         # workers (which read settings.json fresh rather than inheriting the
         # daemon's environment) also route through Headroom.
         _settings_foundry[0] = bool(foundry_upstream)
+        _settings_env_key[0] = "ANTHROPIC_BEDROCK_BASE_URL" if use_bedrock else None
         _saved_base_url[0] = _write_claude_wrap_base_url(
-            proxy_url, foundry_mode=_settings_foundry[0]
+            proxy_url, foundry_mode=_settings_foundry[0], env_key=_settings_env_key[0]
         )
 
         # Per-project savings attribution: tag every request with the launch
@@ -3221,7 +3266,11 @@ def claude(
         click.echo(f"  Error: {e}")
         raise SystemExit(1) from e
     finally:
-        _restore_claude_wrap_base_url(_saved_base_url[0], foundry_mode=_settings_foundry[0])
+        _restore_claude_wrap_base_url(
+            _saved_base_url[0],
+            foundry_mode=_settings_foundry[0],
+            env_key=_settings_env_key[0],
+        )
         cleanup()
 
 
@@ -3281,6 +3330,7 @@ def unwrap_claude(
 
     _restore_claude_wrap_base_url(None)
     _restore_claude_wrap_base_url(None, foundry_mode=True)
+    _restore_claude_wrap_base_url(None, env_key="ANTHROPIC_BEDROCK_BASE_URL")
 
     click.echo()
     click.echo("✓ Claude is no longer durably wrapped by Headroom.")

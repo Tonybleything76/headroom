@@ -191,7 +191,7 @@ shows an **Output Tokens Saved** card next to input compression, labelled
 
 | Agent       | `headroom wrap` | Notes                            |
 |-------------|:---------------:|----------------------------------|
-| Claude Code | ✅              | `--memory` · `--code-graph`      |
+| Claude Code | ✅              | `--memory` · `--code-graph` · Vertex / Bedrock auto-detected |
 | Codex       | ✅              | shares memory with Claude        |
 | Cursor      | ✅              | prints config — paste once       |
 | Aider       | ✅              | starts proxy + launches          |
