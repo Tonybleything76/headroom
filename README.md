@@ -48,7 +48,7 @@ Headroom compresses everything your AI agent reads — tool outputs, logs, RAG c
 
 - **Library** — `compress(messages)` in Python or TypeScript, inline in any app
 - **Proxy** — `headroom proxy --port 8787`, zero code changes, any language
-- **Agent wrap** — `headroom wrap claude|codex|cursor|aider|copilot` in one command
+- **Agent wrap** — `headroom wrap claude|codex|cursor|aider|copilot|opencode` in one command
 - **MCP server** — `headroom_compress`, `headroom_retrieve`, `headroom_stats` for any MCP client
 - **Cross-agent memory** — shared store across Claude, Codex, Gemini, auto-dedup
 - **`headroom learn`** — mines failed sessions, writes corrections to `CLAUDE.md` / `AGENTS.md`
@@ -196,6 +196,7 @@ shows an **Output Tokens Saved** card next to input compression, labelled
 | Cursor      | ✅              | prints config — paste once       |
 | Aider       | ✅              | starts proxy + launches          |
 | Copilot CLI | ✅              | starts proxy + launches          |
+| OpenCode    | ✅              | 75+ providers · auto-discovery   |
 | OpenClaw    | ✅              | installs as ContextEngine plugin |
 
 Any OpenAI-compatible client works via `headroom proxy`. MCP-native: `headroom mcp install`.
@@ -229,6 +230,68 @@ override. Headroom uses GitHub's normal token-exchange endpoint and the Copilot
 API endpoint advertised for the signed-in account.
 
 Platform support note: macOS auth reuse via Copilot CLI Keychain storage has been smoke-tested. Windows Credential Manager, Linux Secret Service / `secret-tool`, and Docker/CI token-injection paths are implemented or planned as auth-discovery paths, but still need real OS validation before they should be considered fully vetted. For Docker and CI, prefer passing an explicit `GITHUB_COPILOT_TOKEN` or `GITHUB_COPILOT_GITHUB_TOKEN` rather than relying on host keychain access.
+
+### OpenCode (75+ providers, auto-discovery)
+
+Headroom wraps [OpenCode](https://opencode.ai/) and routes every configured
+provider through the compression proxy — including direct-call providers
+(anthropic, openai, deepseek, mimo, groq, together…), Zen/Go subscriptions,
+and any user-configured custom providers in `opencode.json`.
+
+```bash
+headroom wrap opencode -- -m deepseek/deepseek-v4-flash
+```
+
+At launch, Headroom reads `opencode.json` and `auth.json` to discover every
+provider you have API keys for, groups them by upstream URL, and starts one
+proxy per unique upstream. The overlay (`OPENCODE_CONFIG_CONTENT`) deep-merges
+baseURL overrides so all 75+ providers route through the proxy simultaneously.
+
+| Feature | Detail |
+|---------|--------|
+| Direct-call providers | anthropic, openai, deepseek, groq, together, fireworks, xai, … |
+| Subscription (Zen/Go) | `opencode` and `opencode-go` get dedicated proxy instances |
+| Custom providers | Auto-discovered from your `opencode.json` (e.g. mimo) |
+| Config injection | `OPENCODE_CONFIG_CONTENT` env var — highest precedence, zero disk mutation |
+| Persistent install | `headroom install apply --target opencode` merges into `opencode.json` |
+| Unwrap | `headroom unwrap opencode` restores from `.headroom-bak` backup |
+| AGENTS.md | RTK/lean-ctx injects into project-level `AGENTS.md` (OpenCode reads it) |
+
+Providers that cannot be routed via a local proxy (`github-copilot`, `gitlab`
+— OAuth-based) are excluded from the overlay. Gemini models via Zen have a
+known path mismatch (`/v1/` vs `/v1beta/`) and are documented as unsupported
+for v1.
+
+### Quick start
+
+```bash
+headroom wrap opencode
+```
+
+Starts the proxy, injects the overlay, launches the TUI. Proxies stop on exit.
+
+### Which command when
+
+| Scenario | Command | Notes |
+|---|---|---|
+| **Daily use** | `headroom wrap opencode` | One proxy per upstream. Zero disk changes. |
+| **CLI with a model** | `headroom wrap opencode -- -m deepseek/deepseek-v4-flash` | Appends model to opencode args. |
+| **Restore original config** | `headroom unwrap opencode` | Restores from `.headroom-bak` backup. |
+
+### Check savings
+
+```bash
+curl -s http://127.0.0.1:8787/stats | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+cb=d['compressions_by_strategy']
+ds=d['display_session']
+last=d.get('recent_requests',d.get('request_logs',[]))[-1] if d.get('recent_requests') or d.get('request_logs') else {}
+print(f'Compressions: {sum(cb.values())} ({dict(cb)})')
+print(f'Session saved: {ds[\"tokens_saved\"]:,} tokens')
+print(f'Last turn: {last.get(\"input_tokens_original\",0):,} -> {last.get(\"input_tokens_optimized\",0):,}')
+"
+```
 
 ## When to use · When to skip
 
@@ -290,7 +353,7 @@ Headroom exposes one stable request lifecycle across `compress()`, the SDK, and 
 
 Provider and tool-specific behavior lives under `headroom/providers/` so core orchestration stays focused on lifecycle, sequencing, and policy.
 
-- **CLI/tool slices**: `headroom/providers/claude`, `copilot`, `codex`, `openclaw`
+- **CLI/tool slices**: `headroom/providers/claude`, `copilot`, `codex`, `openclaw`, `opencode`
 - **Provider runtime slices**: `headroom/providers/claude`, `gemini`, plus shared backend/runtime dispatch in `headroom/providers/registry.py`
 - **Core files stay orchestration-first**: `wrap.py`, `client.py`, `cli/proxy.py`, and `proxy/server.py` delegate provider-specific env shaping, API target normalization, backend selection, and transport dispatch.
 

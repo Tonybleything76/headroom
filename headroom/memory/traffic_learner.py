@@ -84,6 +84,7 @@ class AgentType(str, Enum):
     CODEX = "codex"
     AIDER = "aider"
     GEMINI = "gemini"
+    OPENCODE = "opencode"
     UNKNOWN = "unknown"
 
 

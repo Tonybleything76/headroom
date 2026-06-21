@@ -115,7 +115,7 @@ _CONTEXT_TOOL_ENV = "HEADROOM_CONTEXT_TOOL"
 _CONTEXT_TOOL_RTK = "rtk"
 _CONTEXT_TOOL_LEAN_CTX = "lean-ctx"
 _VALID_CONTEXT_TOOLS = {_CONTEXT_TOOL_RTK, _CONTEXT_TOOL_LEAN_CTX}
-_AGENT_SAVINGS_TARGET_AGENTS = {"claude", "codex", "cursor"}
+_AGENT_SAVINGS_TARGET_AGENTS = {"claude", "codex", "cursor", "opencode"}
 _WRAP_PROXY_TIMEOUT_ENV = "HEADROOM_WRAP_PROXY_TIMEOUT"
 _WRAP_PROXY_TIMEOUT_DEFAULT_SECONDS = 45
 _WRAP_PROXY_TIMEOUT_ML_DEFAULT_SECONDS = 90
@@ -131,7 +131,7 @@ _WRAP_PROXY_TIMEOUT_ML_MODULES = ("torch", "sentence_transformers", "spacy")
 # `init` and `install` via the Claude provider package to prevent drift.
 _TOOL_SEARCH_ENV = TOOL_SEARCH_ENV
 _TOOL_SEARCH_DEFAULT = TOOL_SEARCH_DEFAULT
-_AGENT_SAVINGS_WRAP_AGENTS = {"claude", "codex", "cursor"}
+_AGENT_SAVINGS_WRAP_AGENTS = {"claude", "codex", "cursor", "opencode"}
 _DEFAULT_AGENT_SAVINGS_PROFILE = "agent-90"
 
 
@@ -382,7 +382,7 @@ def _start_proxy(
     # Ensure proxy subprocess uses UTF-8 (Windows defaults to cp1252)
     proxy_env = os.environ.copy()
     proxy_env["PYTHONIOENCODING"] = "utf-8"
-    if agent_type in {"claude", "codex", "cursor"}:
+    if agent_type in _AGENT_SAVINGS_WRAP_AGENTS:
         apply_agent_savings_env_defaults(proxy_env)
 
     # Tell the proxy which agent is being wrapped (for traffic learning output)
@@ -2910,6 +2910,7 @@ def wrap() -> None:
         headroom wrap goose               # Goose (Block) CLI
         headroom wrap openhands           # OpenHands CLI
         headroom wrap openclaw            # OpenClaw plugin bootstrap
+        headroom wrap opencode            # OpenCode CLI (config overlay + launch)
 
     \b
     `wrap` vs `proxy`:
@@ -2919,11 +2920,8 @@ def wrap() -> None:
           OpenAI/Anthropic-compatible client by setting
           ANTHROPIC_BASE_URL / OPENAI_BASE_URL yourself.
 
-    \b
-    Note: `headroom wrap opencode` does NOT exist. For opencode, run
-    `headroom proxy` and point opencode at it via OPENAI_BASE_URL.
-    `openclaw` is a separate tool — different from opencode.
     """
+
 
 
 @main.group()
@@ -4543,6 +4541,200 @@ def openhands(
 
 
 # =============================================================================
+# OpenCode
+# =============================================================================
+
+
+@wrap.command(context_settings={"ignore_unknown_options": True})
+@click.option("--port", "-p", default=8787, type=int, help="Proxy port (default: 8787)")
+@click.option(
+    "--no-context-tool",
+    "--no-rtk",
+    "no_rtk",
+    is_flag=True,
+    help="Skip CLI context-tool setup",
+)
+@click.option("--no-proxy", is_flag=True, help="Skip proxy startup (use existing proxy)")
+@click.option("--learn", is_flag=True, help="Enable live traffic learning")
+@click.option("--memory", is_flag=True, help="Enable persistent cross-session memory")
+@click.option("--verbose", "-v", is_flag=True, help="Verbose output")
+@click.option("--prepare-only", is_flag=True, hidden=True)
+@click.argument("opencode_args", nargs=-1, type=click.UNPROCESSED)
+def opencode(
+    port: int,
+    no_rtk: bool,
+    no_proxy: bool,
+    learn: bool,
+    memory: bool,
+    verbose: bool,
+    prepare_only: bool,
+    opencode_args: tuple,
+) -> None:
+    """Launch OpenCode through Headroom proxy.
+
+    \b
+    Builds a provider-to-upstream map from your ``opencode.json`` and
+    ``auth.json``, groups providers by their upstream URL, and starts
+    one Headroom proxy per unique upstream.  Every provider — anthropic,
+    openai, deepseek, mimo, minimax, opencode (zen), opencode-go, etc. —
+    gets its own port and routes through the correct backend.
+
+    \b
+    No disk mutation — the config overlay lives only for the lifetime of
+    the subprocess.
+
+    \b
+    OpenCode reads AGENTS.md (project-level + global) for instructions.
+    ``--no-context-tool`` skips the RTK/lean-ctx setup that writes
+    context-tool guidance into your project's AGENTS.md.
+
+    \b
+    Examples:
+        headroom wrap opencode                             # TUI, all providers routed
+        headroom wrap opencode -- -m deepseek/deepseek-chat
+        headroom wrap opencode -- -m opencode/deepseek-v4-pro   # Zen
+        headroom wrap opencode --no-context-tool           # Skip RTK setup
+    """
+    opencode_bin = shutil.which("opencode")
+    if not opencode_bin:
+        raise click.UsageError(
+            "`opencode` not found in PATH. "
+            "Install: curl -fsSL https://opencode.ai/install | bash"
+        )
+
+    # Setup CLI context tool — injects into project AGENTS.md.
+    if not no_rtk:
+        _setup_context_tool_for_agent(
+            agent="opencode",
+            agent_display="OpenCode",
+            marker_path=Path.cwd() / "AGENTS.md",
+            on_rtk_ready=lambda rtk: _inject_rtk_instructions(
+                Path.cwd() / "AGENTS.md", verbose=verbose
+            ),
+            verbose=verbose,
+        )
+
+    if prepare_only:
+        return
+
+    from headroom.providers.opencode import build_launch_env as _build_opencode_env
+    from headroom.providers.opencode import build_provider_upstream_map
+
+    project = _project_name_from_cwd()
+
+    # ---- 1. Build provider → upstream map ----
+    upstreams = build_provider_upstream_map()
+    if not upstreams:
+        click.echo("  No providers found in opencode.json or auth.json.")
+        click.echo("  Run `opencode auth` to add API keys, then retry.")
+        return
+
+    # ---- 2. Group providers by upstream, assign ports ----
+    # Each unique upstream needs its own proxy instance.
+    unique_upstreams: dict[str, int] = {}  # upstream_url → assigned port
+    port_map: dict[str, int] = {}  # provider_name → assigned port
+
+    next_port = port
+    for prov_name, upstream_url in sorted(upstreams.items()):
+        if upstream_url not in unique_upstreams:
+            # Skip ports already in use by another headroom proxy
+            # (e.g. claude running on 8787). This allows concurrent
+            # claude + opencode sessions without port conflicts.
+            attempts = 0
+            while _check_proxy(next_port) and attempts < 10:
+                click.echo(f"  port {next_port} in use — skipping")
+                next_port += 1
+                attempts += 1
+            if attempts >= 10 and _check_proxy(next_port):
+                raise click.UsageError(
+                    f"No free port available from {port} to {next_port - 1}. "
+                    "Stop some running headroom proxies and retry."
+                )
+            unique_upstreams[upstream_url] = next_port
+            next_port += 1
+        port_map[prov_name] = unique_upstreams[upstream_url]
+
+    # ---- 3. Start one proxy per unique upstream ----
+    proxies: list[tuple[int, subprocess.Popen]] = []
+
+    if no_proxy:
+        click.echo("  --no-proxy: using existing proxy instance(s)")
+    else:
+        total = len(unique_upstreams)
+        click.echo(f"  Starting {total} proxy instance(s) ...")
+        failed_upstreams: list[tuple[str, str]] = []
+
+        for idx, (upstream_url, assigned_port) in enumerate(unique_upstreams.items(), 1):
+            on_this = [n for n, u in upstreams.items() if u == upstream_url]
+            label = ", ".join(on_this[:3])
+            if len(on_this) > 3:
+                label += f" +{len(on_this) - 3} more"
+
+            click.echo(f"    [{idx}/{total}] port {assigned_port:5d} → {upstream_url[:50]}  ({label})")
+            try:
+                proc = _start_proxy(
+                    assigned_port,
+                    agent_type="opencode",
+                    openai_api_url=upstream_url,
+                    anthropic_api_url=upstream_url,
+                )
+            except RuntimeError as e:
+                failed_upstreams.append((upstream_url, str(e)))
+                continue
+
+            if proc is not None:
+                proxies.append((assigned_port, proc))
+
+        if failed_upstreams:
+            click.echo(f"  Warning: {len(failed_upstreams)} upstream(s) could not start:")
+            for url, err in failed_upstreams:
+                click.echo(f"    {url[:60]}: {err}")
+            # Remove failed providers from port_map so overlay doesn't route to
+            # dead ports.
+            for upstream_url, _ in failed_upstreams:
+                for prov_name, u in list(upstreams.items()):
+                    if u == upstream_url:
+                        port_map.pop(prov_name, None)
+
+        if not proxies:
+            click.echo("  Warning: no proxy instances could be started.")
+        else:
+            click.echo(f"  {len(proxies)}/{total} proxy instance(s) ready.")
+
+    # ---- 4. Build overlay routing each provider to its port ----
+    env, env_display = _build_opencode_env(
+        port_map, environ=os.environ, project=project
+    )
+
+    # ---- 5. Launch opencode ---- (our proxies, so no_proxy=True)
+    try:
+        _launch_tool(
+            binary=opencode_bin,
+            args=opencode_args,
+            env=env,
+            port=port,
+            no_proxy=True,  # We manage our own proxy instances
+            tool_label="OPENCODE",
+            env_vars_display=env_display,
+            learn=learn,
+            memory=memory,
+            agent_type="opencode",
+        )
+    finally:
+        # ---- 6. Clean up all proxy instances ----
+        for assigned_port, proc in proxies:
+            if proc.poll() is not None:
+                continue
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if proxies:
+            click.echo(f"  Stopped {len(proxies)} proxy instance(s).")
+
+
+# =============================================================================
 # OpenClaw
 # =============================================================================
 
@@ -4851,6 +5043,48 @@ def unwrap_openclaw(
     click.echo("  Slot:   plugins.slots.contextEngine = legacy")
     if not no_stop_proxy:
         _echo_unwrap_proxy_stop_status(_stop_local_proxy_for_unwrap(proxy_port), proxy_port)
+    click.echo()
+
+
+# =============================================================================
+# OpenCode (unwrap)
+# =============================================================================
+
+
+@unwrap.command("opencode")
+@click.option("--port", "-p", default=8787, type=int, help="Proxy port (default: 8787)")
+@click.option("--no-stop-proxy", is_flag=True, help="Do not stop the local Headroom proxy")
+def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
+    """Restore opencode.json from the Headroom backup created by ``headroom install apply --target opencode``.
+
+    If a ``.headroom-bak`` backup exists, it is restored and removed.
+    Otherwise this is a safe no-op.
+    """
+    click.echo()
+    click.echo("  ╔═══════════════════════════════════════════════╗")
+    click.echo("  ║           HEADROOM UNWRAP: OPENCODE           ║")
+    click.echo("  ╚═══════════════════════════════════════════════╝")
+    click.echo()
+
+    for candidate in (
+        # Project-level backups (created by install --scope project)
+        Path.cwd() / "opencode.json.headroom-bak",
+        Path.cwd() / "opencode.jsonc.headroom-bak",
+        # Global backups (created by install with auto-detected global config)
+        Path.home() / ".config" / "opencode" / "opencode.json.headroom-bak",
+        Path.home() / ".config" / "opencode" / "opencode.jsonc.headroom-bak",
+    ):
+        if candidate.exists():
+            target = candidate.with_suffix("")  # strip .headroom-bak
+            shutil.copy2(candidate, target)
+            candidate.unlink()
+            click.echo(f"  Restored {target.name} from {candidate.name}.")
+            break
+    else:
+        click.echo("  No Headroom backup found. Nothing to unwrap.")
+
+    if not no_stop_proxy:
+        _echo_unwrap_proxy_stop_status(_stop_local_proxy_for_unwrap(port), port)
     click.echo()
 
 
