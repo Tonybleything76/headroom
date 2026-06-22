@@ -75,6 +75,8 @@ pub(crate) async fn forward_vertex_request(
     attach_sse_tee: bool,
 ) -> Response {
     let path_for_log = uri.path().to_string();
+    // Wall-clock for the savings-store recent-request latency.
+    let rec_start = std::time::Instant::now();
 
     // ─── 1. BUFFER BODY ────────────────────────────────────────────────
     let max = state.config.compression_max_body_bytes as usize;
@@ -133,6 +135,8 @@ pub(crate) async fn forward_vertex_request(
     // The dispatcher uses RawValue-based surgery so `anthropic_version`
     // (and any other non-`messages` top-level field) round-trips
     // byte-equal. Compression off → buffered bytes used unchanged.
+    // Phase H: captured for the savings store; set in the Compressed arm below.
+    let (mut rec_tokens_before, mut rec_tokens_after) = (0u64, 0u64);
     let body_to_send = if state.config.compression {
         // PR-E3: Vertex uses GCP ADC bearer-token auth downstream, not
         // Anthropic credentials, so the PAYG/OAuth/subscription
@@ -177,6 +181,8 @@ pub(crate) async fn forward_vertex_request(
                     markers = markers_inserted.len(),
                     "vertex live-zone compression applied"
                 );
+                rec_tokens_before = tokens_before as u64;
+                rec_tokens_after = tokens_after as u64;
                 body
             }
             compression::Outcome::Passthrough { reason } => {
@@ -199,6 +205,22 @@ pub(crate) async fn forward_vertex_request(
             "compression master switch off; vertex body forwarded unchanged"
         );
         buffered
+    };
+
+    // Phase H: build this Vertex request's savings outcome now but record it once
+    // the upstream result is known, so `requests.failed` reflects connect errors
+    // / non-2xx upstreams.
+    let rec_price = state.price_book.lookup(&ctx.model_id).unwrap_or_default();
+    let rec_outcome = crate::observability::stats::RequestOutcome {
+        provider: "vertex".to_string(),
+        model: ctx.model_id.clone(),
+        tokens_before: rec_tokens_before,
+        tokens_after: rec_tokens_after,
+        input_cost_per_token: rec_price.input,
+        cache_read_cost_per_token: rec_price.cache_read,
+        cache_write_cost_per_token: rec_price.cache_write,
+        request_id: request_id.clone(),
+        ..Default::default()
     };
 
     // ─── 4. RESOLVE BEARER TOKEN ───────────────────────────────────────
@@ -328,6 +350,11 @@ pub(crate) async fn forward_vertex_request(
                 error = %e,
                 "vertex upstream call failed"
             );
+            // Connect/timeout failure — record as a failed request.
+            let mut o = rec_outcome;
+            o.failed = true;
+            o.latency_ms = rec_start.elapsed().as_millis() as u64;
+            state.savings.record(&o, std::time::SystemTime::now());
             return error_response(StatusCode::BAD_GATEWAY, "vertex upstream error");
         }
     };
@@ -335,6 +362,13 @@ pub(crate) async fn forward_vertex_request(
     // ─── 8. STREAM RESPONSE ────────────────────────────────────────────
     let upstream_status = upstream_resp.status();
     let status = StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Record now that the upstream status is known.
+    let mut rec_outcome = rec_outcome;
+    rec_outcome.failed = !status.is_success();
+    rec_outcome.latency_ms = rec_start.elapsed().as_millis() as u64;
+    state
+        .savings
+        .record(&rec_outcome, std::time::SystemTime::now());
     let resp_headers = filter_response_headers(upstream_resp.headers());
 
     // PR-C1 reuse: when `attach_sse_tee` is set AND the upstream

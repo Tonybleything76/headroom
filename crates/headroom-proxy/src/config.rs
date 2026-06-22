@@ -469,6 +469,20 @@ pub struct CliArgs {
         default_value = "https://www.googleapis.com/auth/cloud-platform"
     )]
     pub vertex_adc_scope: String,
+
+    /// Phase H: path to the JSON file that persists dashboard savings stats
+    /// (lifetime totals, history, per-provider/model) across restarts. When
+    /// unset, stats are kept in memory only and reset on restart.
+    #[arg(long = "savings-path", env = "HEADROOM_PROXY_SAVINGS_PATH")]
+    pub savings_path: Option<std::path::PathBuf>,
+
+    /// Transitional: URL of the still-running Python proxy's `/stats`. When set,
+    /// dashboard blocks not yet produced by Rust (provider quota / subscription
+    /// / rate-limit panels) are folded into this proxy's `/stats`, so the Rust
+    /// dashboard is the single source of truth during migration. Fail-open: an
+    /// unreachable Python proxy just omits those blocks.
+    #[arg(long = "upstream-stats-url", env = "HEADROOM_PROXY_UPSTREAM_STATS_URL")]
+    pub upstream_stats_url: Option<String>,
 }
 
 fn parse_duration(s: &str) -> Result<Duration, String> {
@@ -551,9 +565,22 @@ pub struct Config {
     /// PR-D4: GCP ADC OAuth scope used when fetching the bearer
     /// token. Default `https://www.googleapis.com/auth/cloud-platform`.
     pub vertex_adc_scope: String,
+    /// Phase H: persistent savings file path (see `CliArgs::savings_path`).
+    pub savings_path: Option<std::path::PathBuf>,
+    /// Transitional Python `/stats` URL for supplemental blocks (see
+    /// `CliArgs::upstream_stats_url`).
+    pub upstream_stats_url: Option<String>,
 }
 
 impl Config {
+    /// True when the compression master switch is on but the mode is still
+    /// `off` — a contradictory config that silently yields byte-faithful
+    /// passthrough (no savings). The two flags read as mutually exclusive, so
+    /// startup logs a WARN to surface the likely misconfiguration.
+    pub fn compression_enabled_but_mode_off(&self) -> bool {
+        self.compression && self.compression_mode == CompressionMode::Off
+    }
+
     pub fn from_cli(args: CliArgs) -> Self {
         let rewrite_host = if args.no_rewrite_host {
             false
@@ -587,6 +614,8 @@ impl Config {
             bedrock_validate_eventstream_crc: args.bedrock_validate_eventstream_crc,
             vertex_region: args.vertex_region,
             vertex_adc_scope: args.vertex_adc_scope,
+            savings_path: args.savings_path,
+            upstream_stats_url: args.upstream_stats_url,
         }
     }
 
@@ -641,6 +670,33 @@ impl Config {
             // only; the upstream URL is `upstream`).
             vertex_region: "us-central1".to_string(),
             vertex_adc_scope: "https://www.googleapis.com/auth/cloud-platform".to_string(),
+            savings_path: None,
+            upstream_stats_url: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        Config::for_test(Url::parse("http://127.0.0.1:0").unwrap())
+    }
+
+    #[test]
+    fn compression_misconfig_only_when_master_on_and_mode_off() {
+        let mut c = cfg();
+        // default for_test: compression=false, mode=Off
+        assert!(!c.compression_enabled_but_mode_off());
+
+        c.compression = true; // master on, mode still Off → contradictory
+        assert!(c.compression_enabled_but_mode_off());
+
+        c.compression_mode = CompressionMode::LiveZone; // both engaged → fine
+        assert!(!c.compression_enabled_but_mode_off());
+
+        c.compression = false; // master off, mode live_zone → not misconfigured
+        assert!(!c.compression_enabled_but_mode_off());
     }
 }
